@@ -82,7 +82,7 @@ func GetE164Number(phone, countryCode string) (string, bool) {
 	phoneBase := phone
 	phoneSuffix := ""
 
-	if suffixStart := strings.Index(phone, "@@"); suffixStart >= 0 {
+	if suffixStart := strings.Index(phone, "##"); suffixStart >= 0 {
 		phoneBase = strings.TrimSpace(phone[:suffixStart])
 		phoneSuffix = phone[suffixStart:]
 	}
