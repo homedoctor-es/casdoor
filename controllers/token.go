@@ -78,9 +78,21 @@ func (c *ApiController) GetTokens() {
 // @router /get-token [get]
 func (c *ApiController) GetToken() {
 	id := c.Ctx.Input.Query("id")
+	organization := c.Ctx.Input.Query("organization")
 	token, err := object.GetToken(id)
 	if err != nil {
 		c.ResponseError(err.Error())
+		return
+	}
+
+	if token == nil {
+		c.ResponseError(fmt.Sprintf(c.T("general:The token: %s does not exist"), id))
+		return
+	}
+
+	isGlobalAdmin, _ := c.isGlobalAdmin()
+	if token.Organization != organization && !isGlobalAdmin {
+		c.ResponseError(c.T("auth:Unauthorized operation"))
 		return
 	}
 
@@ -178,6 +190,8 @@ func (c *ApiController) GetOAuthToken() {
 	deviceCode := c.Ctx.Input.Query("device_code")
 	subjectToken := c.Ctx.Input.Query("subject_token")
 	subjectTokenType := c.Ctx.Input.Query("subject_token_type")
+	actorToken := c.Ctx.Input.Query("actor_token")
+	actorTokenType := c.Ctx.Input.Query("actor_token_type")
 	audience := c.Ctx.Input.Query("audience")
 	resource := c.Ctx.Input.Query("resource")
 
@@ -238,6 +252,12 @@ func (c *ApiController) GetOAuthToken() {
 			if subjectTokenType == "" {
 				subjectTokenType = tokenRequest.SubjectTokenType
 			}
+			if actorToken == "" {
+				actorToken = tokenRequest.ActorToken
+			}
+			if actorTokenType == "" {
+				actorTokenType = tokenRequest.ActorTokenType
+			}
 			if audience == "" {
 				audience = tokenRequest.Audience
 			}
@@ -250,7 +270,13 @@ func (c *ApiController) GetOAuthToken() {
 		}
 	}
 
+	// Extract DPoP proof header (RFC 9449). Empty string when DPoP is not used.
+	dpopProof := c.Ctx.Request.Header.Get("DPoP")
+
 	host := c.Ctx.Request.Host
+	var pendingDeviceCode string
+	var pendingDeviceAuthCache object.DeviceAuthCache
+
 	if deviceCode != "" {
 		deviceAuthCache, ok := object.DeviceAuthMap.Load(deviceCode)
 		if !ok {
@@ -260,11 +286,42 @@ func (c *ApiController) GetOAuthToken() {
 			}
 			c.SetTokenErrorHttpStatus()
 			c.ServeJSON()
-			c.SetTokenErrorHttpStatus()
 			return
 		}
 
 		deviceAuthCacheCast := deviceAuthCache.(object.DeviceAuthCache)
+
+		if deviceAuthCacheCast.RequestAt.Add(time.Second * object.DeviceAuthExpiresIn).Before(time.Now()) {
+			object.DeviceAuthMap.Delete(deviceCode)
+			c.Data["json"] = &object.TokenError{
+				Error:            "expired_token",
+				ErrorDescription: "token is expired",
+			}
+			c.SetTokenErrorHttpStatus()
+			c.ServeJSON()
+			return
+		}
+
+		if deviceAuthCacheCast.Status == object.DeviceAuthStatusDenied {
+			c.Data["json"] = &object.TokenError{
+				Error:            "access_denied",
+				ErrorDescription: "device login was denied",
+			}
+			c.SetTokenErrorHttpStatus()
+			c.ServeJSON()
+			return
+		}
+
+		if deviceAuthCacheCast.Status == object.DeviceAuthStatusTokenIssued {
+			c.Data["json"] = &object.TokenError{
+				Error:            "access_denied",
+				ErrorDescription: "device_code has already been used",
+			}
+			c.SetTokenErrorHttpStatus()
+			c.ServeJSON()
+			return
+		}
+
 		if !deviceAuthCacheCast.UserSignIn {
 			c.Data["json"] = &object.TokenError{
 				Error:            "authorization_pending",
@@ -272,29 +329,43 @@ func (c *ApiController) GetOAuthToken() {
 			}
 			c.SetTokenErrorHttpStatus()
 			c.ServeJSON()
-			c.SetTokenErrorHttpStatus()
 			return
 		}
-
-		if deviceAuthCacheCast.RequestAt.Add(time.Second * 120).Before(time.Now()) {
+		// Bind client_id to the application from the original device auth request.
+		if deviceAuthCacheCast.ClientId != "" && deviceAuthCacheCast.ClientId != clientId {
 			c.Data["json"] = &object.TokenError{
-				Error:            "expired_token",
-				ErrorDescription: "token is expired",
+				Error:            object.InvalidClient,
+				ErrorDescription: "client_id does not match the device authorization request",
 			}
 			c.SetTokenErrorHttpStatus()
 			c.ServeJSON()
-			c.SetTokenErrorHttpStatus()
 			return
 		}
-		object.DeviceAuthMap.Delete(deviceCode)
-
 		username = deviceAuthCacheCast.UserName
+		scope = deviceAuthCacheCast.Scope
+		pendingDeviceCode = deviceCode
+		pendingDeviceAuthCache = deviceAuthCacheCast
+	} else if grantType == "urn:ietf:params:oauth:grant-type:device_code" {
+		c.Data["json"] = &object.TokenError{
+			Error:            "invalid_request",
+			ErrorDescription: "device_code parameter is required for this grant type",
+		}
+		c.SetTokenErrorHttpStatus()
+		c.ServeJSON()
+		return
 	}
 
-	token, err := object.GetOAuthToken(grantType, clientId, clientSecret, code, verifier, scope, nonce, username, password, host, refreshToken, tag, avatar, c.GetAcceptLanguage(), subjectToken, subjectTokenType, assertion, clientAssertion, clientAssertionType, audience, resource)
+	token, err := object.GetOAuthToken(grantType, clientId, clientSecret, code, verifier, scope, nonce, username, password, host, refreshToken, tag, avatar, c.GetAcceptLanguage(), subjectToken, subjectTokenType, actorToken, actorTokenType, assertion, clientAssertion, clientAssertionType, audience, resource, dpopProof)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
+	}
+
+	if pendingDeviceCode != "" {
+		if _, isTokenError := token.(*object.TokenError); !isTokenError {
+			pendingDeviceAuthCache.Status = object.DeviceAuthStatusTokenIssued
+			object.DeviceAuthMap.Store(pendingDeviceCode, pendingDeviceAuthCache)
+		}
 	}
 
 	c.Data["json"] = token
@@ -340,7 +411,8 @@ func (c *ApiController) RefreshToken() {
 		return
 	}
 
-	refreshToken2, err := object.RefreshToken(application, grantType, refreshToken, scope, clientId, clientSecret, host)
+	dpopProof := c.Ctx.Request.Header.Get("DPoP")
+	refreshToken2, err := object.RefreshToken(application, grantType, refreshToken, scope, clientId, clientSecret, host, dpopProof)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
@@ -556,6 +628,11 @@ func (c *ApiController) IntrospectToken() {
 
 		introspectionResponse.TokenType = token.TokenType
 		introspectionResponse.ClientId = application.ClientId
+
+		// Expose DPoP key binding in the introspection response (RFC 9449 §8).
+		if token.DPoPJkt != "" {
+			introspectionResponse.Cnf = &object.DPoPConfirmation{JKT: token.DPoPJkt}
+		}
 	}
 
 	c.Data["json"] = introspectionResponse

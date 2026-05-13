@@ -31,11 +31,17 @@ import (
 	"github.com/casdoor/casdoor/util"
 )
 
+var orgOwnerObject = []string{
+	"-organization",
+	"-syncer",
+	"-webhook",
+	"-application",
+	"-token",
+}
+
 type Object struct {
-	Owner        string `json:"owner"`
-	Name         string `json:"name"`
-	AccessKey    string `json:"accessKey"`
-	AccessSecret string `json:"accessSecret"`
+	Owner string `json:"owner"`
+	Name  string `json:"name"`
 }
 
 type ObjectWithOrg struct {
@@ -43,14 +49,32 @@ type ObjectWithOrg struct {
 	Organization string `json:"organization"`
 }
 
+// ownerNameFromForm parses form or multipart body for authorization checks when the
+// request is not JSON (e.g. MFA APIs use FormData). RequestBodyFilter caches the raw
+// body but leaves Request.Body restorable for ParseForm/ParseMultipartForm.
+func ownerNameFromForm(ctx *context.Context) (string, string) {
+	ct := ctx.Request.Header.Get("Content-Type")
+	if strings.Contains(ct, "multipart/form-data") {
+		_ = ctx.Request.ParseMultipartForm(32 << 20)
+	} else {
+		_ = ctx.Request.ParseForm()
+	}
+	return ctx.Request.Form.Get("owner"), ctx.Request.Form.Get("name")
+}
+
+func checkIsOrgOwnerObject(urlPath string) bool {
+	for _, suffix := range orgOwnerObject {
+		if strings.HasSuffix(urlPath, suffix) || strings.Contains(urlPath, suffix+"s") {
+			return true
+		}
+	}
+	return false
+}
+
 func getUsername(ctx *context.Context) (username string) {
 	username, ok := ctx.Input.Session("username").(string)
 	if !ok || username == "" {
 		username, _ = getUsernameByClientIdSecret(ctx)
-	}
-
-	if username == "" {
-		username, _ = getUsernameByKeys(ctx)
 	}
 
 	session := ctx.Input.Session("SessionData")
@@ -105,6 +129,10 @@ func getObject(ctx *context.Context) (string, string, error) {
 		return getMcpObject(ctx)
 	}
 
+	if strings.HasPrefix(path, "/api/server/") {
+		return ctx.Input.Param(":owner"), ctx.Input.Param(":name"), nil
+	}
+
 	if method == http.MethodGet {
 		if ctx.Request.URL.Path == "/api/get-policies" {
 			if ctx.Input.Query("id") == "/" {
@@ -121,15 +149,31 @@ func getObject(ctx *context.Context) (string, string, error) {
 			}
 		}
 
+		organization := ctx.Input.Query("organization")
+
 		if !(strings.HasPrefix(ctx.Request.URL.Path, "/api/get-") && strings.HasSuffix(ctx.Request.URL.Path, "s")) {
 			// query == "?id=built-in/admin"
 			id := ctx.Input.Query("id")
 			if id != "" {
-				return util.GetOwnerAndNameFromIdWithError(id)
+				owner, name, err := util.GetOwnerAndNameFromIdWithError(id)
+				if err != nil {
+					return owner, name, err
+				}
+				if organization != "" {
+					return organization, name, nil
+				}
+
+				if strings.HasSuffix(ctx.Request.URL.Path, "organization") {
+					return name, name, nil
+				}
+				return owner, name, nil
 			}
 		}
 
 		owner := ctx.Input.Query("owner")
+		if organization != "" {
+			return organization, "", nil
+		}
 		if owner != "" {
 			return owner, "", nil
 		}
@@ -143,6 +187,21 @@ func getObject(ctx *context.Context) (string, string, error) {
 			}
 		}
 
+		isOwnerObjPath := checkIsOrgOwnerObject(path)
+
+		// For non-GET requests, if the `id` query param is present it is the
+		// authoritative identifier of the object being operated on.  Use it
+		// instead of the request body so that an attacker cannot spoof the
+		// object owner by injecting "owner":"admin" (or any other value) into
+		// the request body while pointing the URL at a different organization's
+		// resource.
+		if id := ctx.Input.Query("id"); id != "" && (!isOwnerObjPath || strings.HasSuffix(path, "update-organization")) {
+			owner, name, err := util.GetOwnerAndNameFromIdWithError(id)
+			if err == nil {
+				return owner, name, nil
+			}
+		}
+
 		body := ctx.Input.RequestBody
 		if len(body) == 0 {
 			return ctx.Request.Form.Get("owner"), ctx.Request.Form.Get("name"), nil
@@ -150,20 +209,21 @@ func getObject(ctx *context.Context) (string, string, error) {
 
 		var obj Object
 
-		if strings.HasSuffix(path, "-application") || strings.HasSuffix(path, "-token") ||
-			strings.HasSuffix(path, "-syncer") || strings.HasSuffix(path, "-webhook") {
+		if isOwnerObjPath && !strings.HasSuffix(path, "-organization") {
 			var objWithOrg ObjectWithOrg
 			err := json.Unmarshal(body, &objWithOrg)
 			if err != nil {
-				return "", "", nil
+				o, n := ownerNameFromForm(ctx)
+				return o, n, nil
 			}
 			return objWithOrg.Organization, objWithOrg.Name, nil
 		}
 
 		err := json.Unmarshal(body, &obj)
 		if err != nil {
-			// this is not error
-			return "", "", nil
+			// Form-urlencoded, multipart, or other non-JSON body (common for web FormData).
+			o, n := ownerNameFromForm(ctx)
+			return o, n, nil
 		}
 
 		if strings.HasSuffix(path, "-organization") {
@@ -178,30 +238,6 @@ func getObject(ctx *context.Context) (string, string, error) {
 		}
 
 		return obj.Owner, obj.Name, nil
-	}
-}
-
-func getKeys(ctx *context.Context) (string, string) {
-	method := ctx.Request.Method
-
-	if method == http.MethodGet {
-		accessKey := ctx.Input.Query("accessKey")
-		accessSecret := ctx.Input.Query("accessSecret")
-		return accessKey, accessSecret
-	} else {
-		body := ctx.Input.RequestBody
-
-		if len(body) == 0 {
-			return ctx.Request.Form.Get("accessKey"), ctx.Request.Form.Get("accessSecret")
-		}
-
-		var obj Object
-		err := json.Unmarshal(body, &obj)
-		if err != nil {
-			return "", ""
-		}
-
-		return obj.AccessKey, obj.AccessSecret
 	}
 }
 
@@ -273,8 +309,12 @@ func getImpersonateUser(ctx *context.Context, subOwner, subName, username string
 				panic(err)
 			}
 
-			if user.IsAdmin && impUserOwner == user.Owner {
+			if user.IsGlobalAdmin() || (user.IsAdmin && impUserOwner == user.Owner) {
 				ctx.Input.SetData("impersonating", true)
+				// For exit-impersonate-user, keep the real admin identity so authz uses admin's permissions
+				if getUrlPath(ctx) == "/api/exit-impersonate-user" {
+					return subOwner, subName, username
+				}
 				return impUserOwner, impUserName, impersonateUser
 			}
 		}
@@ -311,7 +351,17 @@ func ApiFilter(ctx *context.Context) {
 		urlPath = "/api/notify-payment"
 	}
 
-	isAllowed := authz.IsAllowed(subOwner, subName, method, urlPath, objOwner, objName, extraInfo)
+	isAllowed, err := authz.IsAllowed(subOwner, subName, method, urlPath, objOwner, objName, extraInfo)
+	if err != nil {
+		responseError(ctx, err.Error())
+		return
+	}
+
+	if method != "GET" && !strings.HasSuffix(urlPath, "-entry") {
+		util.SafeGoroutine(func() {
+			writePermissionLog(objOwner, subOwner, subName, method, urlPath, isAllowed)
+		})
+	}
 
 	result := "deny"
 	if isAllowed {
@@ -330,7 +380,7 @@ func ApiFilter(ctx *context.Context) {
 	}
 
 	if !isAllowed {
-		if urlPath == "/api/mcp" {
+		if urlPath == "/api/mcp" || strings.HasPrefix(urlPath, "/api/server/") {
 			denyMcpRequest(ctx)
 		} else {
 			denyRequest(ctx)
@@ -347,6 +397,34 @@ func ApiFilter(ctx *context.Context) {
 		util.SafeGoroutine(func() {
 			object.AddRecord(record)
 		})
+	}
+}
+
+func writePermissionLog(objOwner, subOwner, subName, method, urlPath string, allowed bool) {
+	providers, err := object.GetProvidersByCategory(objOwner, "Log")
+	if err != nil {
+		return
+	}
+
+	severity := "info"
+	if !allowed {
+		severity = "warning"
+	}
+	message := fmt.Sprintf("sub=%s/%s method=%s url=%s objOwner=%s allowed=%v", subOwner, subName, method, urlPath, objOwner, allowed)
+
+	for _, provider := range providers {
+		// System Log is a pull-based collector; it does not accept Write calls.
+		if provider.Type == "System Log" {
+			continue
+		}
+		if provider.State == "Disabled" {
+			continue
+		}
+		logProvider, err := object.GetLogProviderFromProvider(provider)
+		if err != nil {
+			continue
+		}
+		_ = logProvider.Write(severity, message)
 	}
 }
 

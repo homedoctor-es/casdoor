@@ -19,6 +19,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 
 	"github.com/casdoor/casdoor/conf"
@@ -46,6 +47,9 @@ type OidcDiscovery struct {
 	RequestParameterSupported              bool     `json:"request_parameter_supported"`
 	RequestObjectSigningAlgValuesSupported []string `json:"request_object_signing_alg_values_supported"`
 	EndSessionEndpoint                     string   `json:"end_session_endpoint"`
+	BackchannelLogoutSupported             bool     `json:"backchannel_logout_supported"`                // OIDC Back-Channel Logout 1.0
+	BackchannelLogoutSessionSupported      bool     `json:"backchannel_logout_session_supported"`        // OIDC Back-Channel Logout 1.0
+	DPoPSigningAlgValuesSupported          []string `json:"dpop_signing_alg_values_supported,omitempty"` // RFC 9449
 }
 
 type WebFinger struct {
@@ -126,7 +130,7 @@ func GetOidcDiscovery(host string, applicationName string) OidcDiscovery {
 	}
 
 	// Default OIDC scopes
-	scopes := []string{"openid", "email", "profile", "address", "phone", "offline_access"}
+	scopes := []string{"openid", "email", "profile", "address", "phone", "offline_access", "device_sso"}
 
 	// Merge application-specific custom scopes if application is provided
 	if applicationName != "" {
@@ -167,6 +171,9 @@ func GetOidcDiscovery(host string, applicationName string) OidcDiscovery {
 		RequestParameterSupported:              true,
 		RequestObjectSigningAlgValuesSupported: []string{"HS256", "HS384", "HS512"},
 		EndSessionEndpoint:                     fmt.Sprintf("%s/api/logout", originBackend),
+		BackchannelLogoutSupported:             true,
+		BackchannelLogoutSessionSupported:      true,
+		DPoPSigningAlgValuesSupported:          []string{"RS256", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"},
 	}
 
 	return oidcDiscovery
@@ -270,13 +277,14 @@ func GetWebFinger(resource string, rels []string, host string, applicationName s
 	return wf, nil
 }
 
-func GetDeviceAuthResponse(deviceCode string, userCode string, host string) DeviceAuthResponse {
+func GetDeviceAuthResponse(deviceCode string, userCode string, cancelToken string, host string, expiresIn int) DeviceAuthResponse {
 	originFrontend, _ := getOriginFromHost(host)
 
 	return DeviceAuthResponse{
 		DeviceCode:      deviceCode,
 		UserCode:        userCode,
-		VerificationUri: fmt.Sprintf("%s/login/oauth/device/%s", originFrontend, userCode),
-		ExpiresIn:       120,
+		VerificationUri: fmt.Sprintf("%s/login/oauth/device/%s?cancelToken=%s", originFrontend, userCode, url.QueryEscape(cancelToken)),
+		ExpiresIn:       expiresIn,
+		Interval:        DeviceAuthInterval,
 	}
 }
